@@ -1,12 +1,14 @@
 # 本机连接与恢复
 
-运行前检查当前机器，不沿用他人的安装路径或模型文件。辅助脚本已在 Windows、Python 3.13 和 Blender 5.2 LTS 组合上实测；普通 Python 工具要求 Python 3.11+，其他 Blender 版本需要自行验证。
+运行前检查当前机器，不沿用他人的安装路径或模型文件。普通工具要求 Python 3.11+。本轮在 macOS、Python 3.12 和 Blender 5.2.2 LTS 上做了后台实渲验证。Windows 和其他版本需按目标环境复测。
+
+先核对 `python --version` 与 `python -c "import sys; print(sys.executable)"`。按本机情况将 python 改为已有解释器的完整路径，或用 python3.12、py -3.12。混合对图时加 `doctor --with-hero` 确认 Pillow 和 NumPy 可导入。仅分流无需图像库，也不要为此改系统 Python。
 
 ## 找到 Blender
 
 `project_workflow.py doctor` 会依次检查 `BLENDER_EXE`、PATH 中的 `blender` 以及有限的常规安装位置。非默认安装路径使用 `doctor --blender <可执行文件路径>`，或配置当前终端的 `BLENDER_EXE` 环境变量。
 
-此检查只读，不下载软件、不启动或终止 Blender、不修改全局配置。GPU 应以当前 Blender 实际检测到的设备为准；OptiX 不可用时选择可用 GPU 或 CPU。
+此检查会查询 Blender 版本，不打开桌面工程或改动全局配置。读取现有工程的 init 和 adopt-hero 还会启动独立后台 Blender。GPU 应以当前 Blender 实际检测到的设备为准；OptiX 不可用时选择可用 GPU 或 CPU。
 
 ## 连接 Blender MCP
 

@@ -23,6 +23,9 @@ SOURCE = ROOT / "skill"
 REQUIRED = (
     "SKILL.md",
     "agents/openai.yaml",
+    "scripts/route_blender.py",
+    "scripts/workflow_contract.py",
+    "scripts/blender_source.py",
     "scripts/project_workflow.py",
     "scripts/blender_workflow.py",
     "scripts/deliver_workflow.py",

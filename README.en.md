@@ -6,15 +6,29 @@ Use product photos or design screenshots as references to create editable 3D mod
 
 This is a **Codex skill and local helper toolkit**. AI interprets images, writes object-specific modeling logic, and judges visual differences. The tools handle project initialization, Blender connections, staged renders, project checks, and delivery packaging.
 
+For a locked hero view or candidate screening, start with [blender-reference-rebuild-sop](https://github.com/gkgy/blender-reference-rebuild-sop). Use this skill for orbit views, animation, reuse or editable asset review, even with one photo. For both deliverables, match the hero first and continue in the same project. The [skill entry point](skill/SKILL.md) includes the routing command and standalone fallback.
+
+## Emergency stop button from the same viewpoint
+
+**Original photograph on the left, Blender render on the right**, each 1351×852 pixels. Click the comparison to enlarge it or [view the original photograph](https://upload.wikimedia.org/wikipedia/commons/d/df/Emergency_stop_button.jpg).
+
+[![Cjp24’s photograph of an emergency stop button on the left and a Blender reconstruction from the same viewpoint on the right](docs/examples/emergency-stop-comparison.png)](docs/examples/emergency-stop-comparison.png?raw=true)
+
+The silhouette IoU of **0.9965** measures outline overlap only. It cannot quantify overall fidelity. Across the full frame, **42.15%** of pixels differed and block SSIM was **0.6722**. Differences in lighting, materials and small parts such as the indicator light mean the render **failed the strict photorealism check**. Physical dimensions and hidden structures are estimates.
+
+Original photograph by Cjp24, [*Emergency stop button*](https://commons.wikimedia.org/wiki/File:Emergency_stop_button.jpg). The comparison adds a 3D reconstruction in Blender and a side-by-side layout. It uses the same [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) license as the photograph. This license covers the images only and does not apply to the source code.
+
 ## Capabilities
 
 - Start modeling from product photos, concept drawings, or multi-view screenshots.
 - Revise an existing `.blend` project against new references while preserving the source version.
 - Check blockout silhouettes and connections before refining materials, colors, and lighting.
-- Arrange independent structure and material reviews where subagents are supported.
+- Arrange independent structure and material reviews when useful and permitted.
 - Deliver an editable project, required views, reference-comparison pages, review records, and a ZIP archive.
 
 Best suited to products with clear silhouettes, components, and connections, such as headphones, speakers, small devices, and enclosure designs. Geometry must be built for each new reference; the workflow does not automatically turn any photo into a complete model.
+
+See [the command reference](skill/references/commands.md) for adoption and delivery. Reopen the derived file in a clean background process, complete the visual review, bind it to the outputs with `--record-review`, then package separately. The gallery retains the hero and asset verdicts separately. Include only authorized textures. Source checkpoints are recorded by relative path and digest.
 
 ## Requirements
 
@@ -22,7 +36,7 @@ Best suited to products with clear silhouettes, components, and connections, suc
 | --- | --- |
 | Codex | An environment that supports local skills, tool execution, and image reading |
 | Python | 3.11 or later; regular Python helpers use only the standard library |
-| Blender | Verified on Windows + Blender 5.2; other versions and operating systems require verification |
+| Blender | This revision was tested on macOS with Blender 5.2.2 LTS. Verify other environments separately. |
 | Blender Python | `blender_workflow.py` must run inside Blender using its bundled `bpy` |
 | Blender MCP | Prefer an existing configured connection; the built-in client can also connect to a locally running service |
 | GPU | Optional; use devices recognized by Blender or use CPU |
@@ -69,7 +83,7 @@ You do not need to fill out every configuration field or run the helpers yoursel
 4. **Materials and lighting:** Handle fabric, cushions, plastic, metal, and transparent parts separately; render comparisons when useful.
 5. **Review and delivery:** Save a new version, reopen it in an independent Blender process for checks, and generate illustrations and the delivery package.
 
-When subagents are available, reviewers independently inspect the reference and stage outputs. Otherwise, the main agent reviews in separate rounds and records that accurately. Programmatic checks and visual reviews are recorded separately; passing file checks is not evidence of visual similarity.
+When independent review is useful and permitted, reviewers independently inspect the reference and stage outputs. Otherwise, the main agent reviews in separate rounds and records that accurately. Programmatic checks and visual reviews are recorded separately; passing file checks is not evidence of visual similarity.
 
 ## Outputs
 
@@ -114,3 +128,5 @@ python -X utf8 -m unittest discover -s tests -v
 ```
 
 Tests cover project initialization, source preservation, installation safeguards, and uncertain MCP outcomes. They do not require Blender or network services. GitHub Actions runs these checks on Windows / Ubuntu with Python 3.11 / 3.13; this does not replace local Blender rendering tests or visual acceptance of a model.
+
+For the opt-in render test, set `BLENDER_EXE` and run `python tests/blender_roundtrip.py` with Pillow available. A temporary scene exercises camera cuts, collection instances, texture packing and a single-frame repair after extraction.

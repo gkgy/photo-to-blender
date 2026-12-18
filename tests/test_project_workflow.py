@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -124,7 +125,10 @@ class WorkflowTests(unittest.TestCase):
         blend = self.root / "existing.blend"
         blend.write_bytes(b"BLENDER-v300-source-baseline")
         original = blend.read_bytes()
-        self.create_project(blend)
+        # This portable fixture tests byte preservation. blender_roundtrip.py opens a real file.
+        with patch.object(workflow, "blender_probe", return_value={}) as probe:
+            self.create_project(blend)
+        self.assertEqual(probe.call_args.args[0], blend.resolve())
         metadata = json.loads((self.project / "project.json").read_text(encoding="utf-8"))
         self.assertEqual(metadata["source_blend"], "model/model_v001.blend")
         self.assertEqual(metadata["blend_file"], "model/model_v002.blend")

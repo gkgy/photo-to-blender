@@ -2,7 +2,7 @@
 
 日常使用只需安装 Skill、附上图片并向 Codex 描述目标。本文面向希望手动运行工具、检查连接或接入自己的 Blender 脚本的用户。
 
-普通 Python 脚本需要 Python 3.11 或更高版本，不需要额外的 pip 包。`blender_workflow.py` 使用 Blender 自带的 Python，不能直接用普通 `python` 运行。
+普通项目工具需要 Python 3.11 或更高版本，默认使用标准库。以下 python 均可替换为已有解释器的完整路径或 py -3.12。混合对图用 `doctor --with-hero` 预检快速版所需的 Pillow 与 NumPy。仅分流无需图像依赖。`blender_workflow.py` 使用 Blender 自带的 Python，不能直接用普通 `python` 运行。
 
 ## 1. 安装与调用
 
@@ -76,9 +76,13 @@ python -X utf8 "$workflowSkill/scripts/project_workflow.py" init --project $repl
 --blend-source ./input/source.blend
 ```
 
-初始化会逐字节复制参考图并记录 SHA-256。已有工程复制为 `model/model_v001.blend`，后续工作文件默认设为 `model/model_v002.blend`；没有来源工程时，工作文件为 v001。非空目标目录会被拒绝，继续已有项目时应直接使用原项目配置。
+初始化会逐字节复制参考图并记录 SHA-256。提供 .blend 时，在原路径用后台 Blender 核实外链，缺图时先恢复依赖。已有工程复制为 `model/model_v001.blend`，可内嵌的单图贴图会写入独立的 `model/input_packed.blend`。首次加载使用 `source_blend` 指定的实际输入。后续工作文件默认设为 `model/model_v002.blend`；没有来源工程时，工作文件为 v001。非空目标目录会被拒绝，继续已有项目时应直接使用原项目配置。
 
 初始化后，填写 `brief.json` 的可见结构、优先问题和推定部分。没有依据的尺寸保持未知或明确标注为假设，不把像素比例当成真实毫米尺寸。
+
+### 从快速版交接
+
+需要正背两张或静态爆炸图时，单张参考也可直接选 asset。主视图需先独立验收才选 both。已有工程只补帧时直接续做，不再次分流。首次交接参考[命令与旧工程迁移](../skill/references/commands.md#接续锁定机位)。检查点须通过 Blender 打开检查，原相机、集合、单位和主视图证据需匹配，原始 blocked 保留。旧档不完整时记录选择依据，禁止用补渲覆盖锁定资料。
 
 ## 5. 建模与配置场景
 
@@ -128,7 +132,7 @@ python -X utf8 "$workflowSkill/scripts/project_workflow.py" init --project $repl
 }
 ```
 
-场景和相机名必须与实际工程一致，输出路径不能重复。需要前后对比时，可添加 `baseline_image`，指向项目内上一版图片的相对路径。
+场景与相机名应与工程一致。显式相机优先于时间线绑定，省略相机时保留切镜，frame 传整数。清单输出使用独立的项目相对路径。需要前后对比时，可添加 `baseline_image`，指向项目内上一版图片的相对路径。
 
 ## 6. 执行 Blender 辅助阶段
 
@@ -180,19 +184,22 @@ print(runtime.run(
 
 ### 通过 Blender 后台命令
 
-使用当前实际输入工程。以下示例中的 v001 仅为占位；续做时应依据 `project.json` 选择文件。
+以下命令用于已有来源且含清单机位的首次渲染。无来源时加载自己建好的模型。续做时加载当前派生文件 blend_file。
 
 ```powershell
-& $workflowBlender --background "$replicaProject/model/model_v001.blend" --python "$workflowSkill/scripts/blender_workflow.py" -- --project $replicaProject --action render --stage gray
+$cfg = Get-Content -Raw -Encoding UTF8 "$replicaProject/project.json" | ConvertFrom-Json
+$inputBlend = Join-Path $replicaProject $cfg.source_blend
+& $workflowBlender --background --factory-startup --disable-autoexec $inputBlend --python-exit-code 1 --python "$workflowSkill/scripts/blender_workflow.py" -- --project $replicaProject --action render --stage gray
+if ($LASTEXITCODE -ne 0) { throw "渲染失败，先检查日志" }
 ```
 
-需要覆盖已经由工作流保存的派生版本时，在末尾加入 `--overwrite-derived`。修改阶段后，只重渲染受影响的图，避免不必要地执行 `--stage all`。
+需要覆盖已经由工作流保存的派生版本时，在末尾加入 `--overwrite-derived`。修改阶段后，只重渲染受影响的图，用可重复的 `--only renders/file.png` 指定输出。模拟、缓存与运动模糊可能影响相邻帧，先检查依赖范围。预算分开计启动、保存与单帧时间，升档后重新试渲。
 
 ## 7. 评估与迭代
 
 先比较同角度灰模的轮廓、厚度、地标比例与连接，再比较材质和受光。透明外罩在统一灰材质下可能遮住内部零件；此时补看独立部件或爆炸视图。
 
-有子 Agent 时，第一次评估给出原图、阶段输出和用户要求，避免把希望得到的结论写进提示。每轮优先处理最影响相似度的 1–3 项。具体提示见 [独立评估说明](../skill/references/review.md)。
+允许委派且独立检查有帮助时，第一次评估给出原图、阶段输出和用户要求，避免把希望得到的结论写进提示。每轮优先处理最影响相似度的 1–3 项。具体提示见 [独立评估说明](../skill/references/review.md)。
 
 在 `reviews/review.json` 中记录：
 
@@ -216,20 +223,26 @@ print(runtime.run(
 保存最终派生工程后，在一个新的后台 Blender 进程中打开它。下面直接读取 `project.json` 中的当前文件名：
 
 ```powershell
-$replicaConfig = Get-Content -Raw -LiteralPath "$replicaProject/project.json" | ConvertFrom-Json
+$replicaConfig = Get-Content -Raw -Encoding UTF8 -LiteralPath "$replicaProject/project.json" | ConvertFrom-Json
 $replicaBlend = Join-Path $replicaProject $replicaConfig.blend_file
-& $workflowBlender --background $replicaBlend --python "$workflowSkill/scripts/blender_workflow.py" -- --project $replicaProject --action inspect
+& $workflowBlender --background --factory-startup --disable-autoexec $replicaBlend --python-exit-code 1 --python "$workflowSkill/scripts/blender_workflow.py" -- --project $replicaProject --action inspect
+if ($LASTEXITCODE -ne 0) { throw "重开失败，不使用旧检查结果" }
+python -X utf8 "$workflowSkill/scripts/deliver_workflow.py" --project $replicaProject --record-review
+if ($LASTEXITCODE -ne 0) { throw "评估未登记" }
 python -X utf8 "$workflowSkill/scripts/deliver_workflow.py" --project $replicaProject
+if ($LASTEXITCODE -ne 0) { throw "本轮打包失败" }
 ```
 
-检查工具不修改工程。交付工具验证原图哈希、当前工程与检查记录是否一致、参考图是否已打包保留、PNG 尺寸和评估状态，然后生成：
+检查工具不修改工程。核对本次 `logs/blender_inspection.json` 的 fresh_background 与 dependencies。打包验证原图、锁定资料、已保存版本、每项实际相机与帧、可完整解压的 RGB/RGBA 8 位 PNG 和已登记评估。任何补渲都会使旧评估范围失效。跨版本沿用需逐项说明依据，详见[评估范围](../skill/references/review.md#登记复核范围)。
+
+交付目录包含以下文件。
 
 - `index.html`：离线视图浏览与原图并排比较。
 - `.blend`、配置、参考图、渲染图和评估记录。
 - `manifest.json`：交付文件清单与哈希。
 - ZIP：完整交付包，创建后检查压缩包完整性。
 
-每次创建独立交付目录，最新路径写入 `delivery/latest.json`。网页用于人工比较，不自动对齐两张图或计算相似度。
+每次创建独立交付目录，最新路径写入 `delivery/latest.json`。网页用于人工比较。来源 .blend 仅在 provenance 留存相对路径和哈希。解压到新目录，按解压后的清单重开 inspect，再用 `--only` 和 `--overwrite-derived` 在该副本抽渲，核对 RGBA 图像差异与依赖。需要保留旧版本时先指定新 blend_file。
 
 如果用户先要阶段预览，或评估尚未完成，使用草稿模式：
 

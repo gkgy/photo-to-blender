@@ -10,9 +10,13 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import re
+import runpy
 import shutil
+from types import SimpleNamespace
 import socket
 import subprocess
 import sys
@@ -23,6 +27,7 @@ import uuid
 SCHEMA_VERSION = 1
 HOST = "127.0.0.1"
 SCRIPT_ROOT = Path(__file__).resolve().parent
+contract = SimpleNamespace(**runpy.run_path(str(SCRIPT_ROOT / "workflow_contract.py")))
 DIRECTORIES = ("reference", "model", "renders", "reviews", "logs", "delivery")
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 
@@ -77,7 +82,36 @@ def check_destination(target):
             raise WorkflowError(f"项目目录非空，已拒绝覆盖：{target}。请选择新的项目目录。")
 
 
-def init_project(project, references, title, blend_source=None):
+def initial_brief():
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "status": "draft",
+        "subject": "",
+        "known_dimensions_mm": [],
+        "silhouette_landmarks_normalized": [],
+        "visible_structure": [],
+        "inferred_structure": [],
+        "priorities": [],
+        "target_views": [],
+        "notes": [],
+        "field_guide": {
+            "known_dimensions_mm": "每项填写 name、value_mm、reference_path、evidence；没有证据时留空。",
+            "silhouette_landmarks_normalized": "每项填写 name、reference_path、x、y；以原图左上角为 (0,0)，右下角为 (1,1)。",
+            "visible_structure": "每项填写 part、observation、reference_path，记录照片直接可见的事实。",
+            "inferred_structure": "每项填写 part、assumption、reason、confidence，明确哪些结构来自推定。",
+            "priorities": "按顺序填写本次最影响相似度的轮廓、厚度、接合、材质或视角问题。",
+        },
+    }
+
+
+def initial_review():
+    return {
+        "schema_version": SCHEMA_VERSION, "status": "pending",
+        "observations": [], "accepted_changes": [], "remaining_differences": [],
+    }
+
+
+def init_project(project, references, title, blend_source=None, blender=None):
     if not str(title).strip():
         raise WorkflowError("项目标题不能为空。")
     if not references:
@@ -108,8 +142,18 @@ def init_project(project, references, title, blend_source=None):
             (staging / relative).write_bytes(data)
             images.append({"path": relative, "sha256": hashlib.sha256(data).hexdigest(),
                            "original_name": source.name})
+        source, original, provenance = None, None, {}
         if blend:
-            shutil.copy2(blend, staging / "model/model_v001.blend")
+            source = "model/model_v001.blend"
+            shutil.copy2(blend, staging / source)
+            packed = "model/input_packed.blend"
+            blender_probe(blend, blender, packed_target=str(staging / packed))
+            if contract.digest(blend) != contract.digest(staging / source):
+                raise WorkflowError("Source changed during initialization.")
+            if (staging / packed).is_file():
+                source, original = packed, source
+                provenance["original_copy"] = source_record(staging, original)
+            provenance["source_blend"] = source_record(staging, source)
         metadata = {
             "schema_version": SCHEMA_VERSION,
             "title": str(title).strip(),
@@ -118,34 +162,14 @@ def init_project(project, references, title, blend_source=None):
             "unit_scale_length": 0.001,
             "subject_collection": "SUBJECT",
             "scene": "Scene",
-            "source_blend": "model/model_v001.blend" if blend else None,
+            "source_blend": source, "original_copy": original,
+            "project_id": uuid.uuid4().hex, "provenance": provenance,
             "blend_file": "model/model_v002.blend" if blend else "model/model_v001.blend",
             "render_jobs": [],
         }
         write_json(staging / "project.json", metadata)
-        write_json(staging / "brief.json", {
-            "schema_version": SCHEMA_VERSION,
-            "status": "draft",
-            "subject": "",
-            "known_dimensions_mm": [],
-            "silhouette_landmarks_normalized": [],
-            "visible_structure": [],
-            "inferred_structure": [],
-            "priorities": [],
-            "target_views": [],
-            "notes": [],
-            "field_guide": {
-                "known_dimensions_mm": "每项填写 name、value_mm、reference_path、evidence；没有证据时留空。",
-                "silhouette_landmarks_normalized": "每项填写 name、reference_path、x、y；以原图左上角为 (0,0)，右下角为 (1,1)。",
-                "visible_structure": "每项填写 part、observation、reference_path，记录照片直接可见的事实。",
-                "inferred_structure": "每项填写 part、assumption、reason、confidence，明确哪些结构来自推定。",
-                "priorities": "按顺序填写本次最影响相似度的轮廓、厚度、接合、材质或视角问题。",
-            },
-        })
-        write_json(staging / "reviews/review.json", {
-            "schema_version": SCHEMA_VERSION, "status": "pending",
-            "observations": [], "accepted_changes": [], "remaining_differences": [],
-        })
+        write_json(staging / "brief.json", initial_brief())
+        write_json(staging / "reviews/review.json", initial_review())
         # Recheck at commit time; never merge into an existing project.
         check_destination(target)
         if target.exists():
@@ -168,6 +192,277 @@ def check_port(port):
     if not 1 <= int(port) <= 65535:
         raise WorkflowError("端口必须在 1 到 65535 之间。")
     return int(port)
+
+
+def blender_probe(source, executable, **request):
+    blender = next((path for path in blender_candidates(executable) if path.is_file()), None)
+    if not blender:
+        raise WorkflowError("A Blender executable is required to verify this source. Set BLENDER_EXE or --blender.")
+    args = [str(blender), "--background", "--factory-startup", "--disable-autoexec",
+            str(source), "--python-exit-code", "1", "--python", str(SCRIPT_ROOT / "blender_source.py"),
+            "--", json.dumps({"source": str(source), **request})]
+    run = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace",
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    rows = [line for line in run.stdout.splitlines() if line.startswith("SOURCE_RESULT ")]
+    if run.returncode or len(rows) != 1:
+        raise WorkflowError("Blender checkpoint validation failed: " + (run.stdout + run.stderr)[-1500:])
+    return json.loads(rows[0].removeprefix("SOURCE_RESULT "))
+
+
+def source_record(root, name):
+    return {"path": name, "sha256": contract.digest(contract.within(root, name, must_exist=True))}
+
+
+def setting_matches(value, expected, field):
+    if field == "unit_scale_length":
+        return math.isclose(value, expected, rel_tol=1e-6)
+    return value == expected
+
+
+def check_seal(root, state, manifest, settings, source, evidence):
+    """Consume the companion's sealed inventory without executing scripts from the job."""
+    hashes = state["heroHashes"]
+    for field in ("lockedCandidate", "lockedMetrics", "bestRender", "heroReport"):
+        state[field] = state[field].replace("\\", "/")
+    if not hashes or sorted(hashes) != sorted(state["heroEvidence"]):
+        raise WorkflowError("Incomplete hero seal")
+    contract.checked_files(root, hashes)
+    report = contract.read(root / "qa/blend-report.json")
+    metrics = contract.read(contract.within(root, state["lockedMetrics"]))
+    status = state["heroStatus"]
+    result_line = (root / "qa/report.md").read_text(encoding="utf-8-sig").strip().splitlines()[-1:]
+    result = {"blocked": "final result: blocked", "passed": "final result: passed — single-view visual match"}
+    if (state.get("cameraLocked") is not True or state.get("environmentLocked") is not True
+            or state["lockedCandidate"] != source or hashes[source] != report["blendSha256"]
+            or report["passed"] is not True or state["scene"] != report["scene"]
+            or state["camera"] != report["camera"] or state["subjectCollection"] != report["subjectCollection"]
+            or state["scaleLength"] != report["units"]["scaleLength"] or status not in result
+            or result_line != [result[status]] or state["heroReport"] != "qa/report.md"
+            or not state["lockedMasks"]):
+        raise WorkflowError("Hero lock differs from its sealed checkpoint, report or selection")
+    for key, field in (("scene", "scene"), ("camera", "camera"), ("subjectCollection", "subject_collection"),
+                       ("scaleLength", "unit_scale_length")):
+        if not setting_matches(state[key], settings[field], field):
+            raise WorkflowError(f"Requested {field} differs from sealed hero")
+    required = {"analysis/reference-manifest.json", "qa/report.md", "qa/blend-report.json",
+                "src/scene_params.json", source, state["bestRender"], state["lockedMetrics"],
+                manifest["working"]["path"], manifest["source"]["copiedPath"], manifest["target"]["primaryCrop"],
+                *state["lockedMasks"].values(), *state.get("additionalEvidence", [])}
+    parent = contract.within(root, state["lockedMetrics"]).parent
+    for name in ("diff", "edge_diff", "overlay", "reference_mask", "actual_mask", "valid_mask", "alpha_diff"):
+        required.add((parent / (name + ".png")).relative_to(root).as_posix())
+    if (not {p.replace("\\", "/") for p in required} <= hashes.keys()
+            or metrics["sources"]["actual"]["sha256"] != hashes[state["bestRender"]]
+            or metrics["sources"]["reference"]["sha256"] != manifest["target"]["sha256"]
+            or metrics["actualWasResized"] or metrics["stage"] not in ("preview", "formal")
+            or metrics["actualCrop"] or metrics["referenceCrop"]
+            or [metrics["width"], metrics["height"]] != report["render"]["effectiveResolution"]
+            or [metrics["width"], metrics["height"]] != [manifest["target"]["width"], manifest["target"]["height"]]
+            or (status == "passed" and (metrics["stage"] != "formal" or metrics["profile"] == "draft"
+                                        or metrics["passedAutomaticMetrics"] is not True))):
+        raise WorkflowError("Hero measurements do not support the recorded conclusion")
+    for name, digest in hashes.items():
+        if name != source:
+            if Path(name).suffix.lower() == ".blend":
+                raise WorkflowError("Additional source blends require a separate transfer")
+            evidence[name] = digest
+
+
+def hero_metadata(root, source, settings, reason, blender):
+    """Freeze selected evidence, preserving historic absolute paths in the original reports."""
+    evidence = {}
+    gaps = []
+
+    omitted = object()
+
+    def keep(name, expected=omitted):
+        path = contract.within(root, name, must_exist=True)
+        relative = path.relative_to(root).as_posix()
+        if (path.suffix.lower() == ".blend" or path.relative_to(root).parts[0].casefold() == "delivery"
+                or relative in ("project.json", "index.html", "manifest.json", contract.REVIEW, contract.SCOPE,
+                                contract.INSPECTION, contract.INDEX)):
+            raise WorkflowError(f"Cannot use a source blend or an asset output as hero evidence: {name}")
+        digest = contract.digest(path)
+        if expected is not omitted and digest != expected:
+            raise WorkflowError(f"Hero evidence differs from registered digest: {name}")
+        evidence[relative] = digest
+        return relative
+
+    if (root / "analysis/.crop-pending").exists():
+        raise WorkflowError("Finish the interrupted crop registration before adoption")
+    manifest_name = keep("analysis/reference-manifest.json")
+    state_name = keep("analysis/active-state.json")
+    manifest = contract.read(root / manifest_name)
+    state = contract.read(root / state_name)
+    ref = keep(manifest["source"]["copiedPath"], manifest["source"]["sha256"])
+    crop = keep(manifest["target"]["primaryCrop"], manifest["target"]["sha256"])
+    handoff = {"phase": "asset", "camera": settings["camera"], "active_state": state_name,
+               "reference_manifest": manifest_name, "crop": crop, "evidence": evidence}
+    sealed = "heroHashes" in state or "heroEvidence" in state
+    if sealed:
+        check_seal(root, state, manifest, settings, source, evidence)
+    handoff["sealed"] = sealed
+    if manifest.get("working"):
+        working = manifest["working"]
+        handoff["working"] = keep(working["path"], working["sha256"])
+
+    def paths(value):
+        if isinstance(value, dict):
+            if "path" in value:
+                yield value["path"]
+            else:
+                for item in value.values():
+                    yield from paths(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from paths(item)
+        elif value:
+            yield value
+
+    candidate = state.get("lockedCandidate")
+    if isinstance(candidate, dict):
+        candidate = candidate.get("path") or candidate.get("blend")
+    if not candidate or state.get("cameraLocked") is not True:
+        gaps.append("no confirmed camera/checkpoint lock")
+    elif contract.within(root, candidate) != root / source:
+        gaps.append("selected checkpoint differs from lockedCandidate")
+        handoff["other_checkpoint"] = candidate
+    for key, field in (("scene", "scene"), ("camera", "camera"), ("subjectCollection", "subject_collection"),
+                       ("subject_collection", "subject_collection"), ("scaleLength", "unit_scale_length"),
+                       ("unit_scale_length", "unit_scale_length"), ("unitScaleLength", "unit_scale_length")):
+        if state.get(key) is not None and not setting_matches(state[key], settings[field], field):
+            gaps.append(f"{key} differs from active state")
+    for key in ("lockedMasks", "lockedRender", "bestRender", "baseline", "baselineImage",
+                "sceneParams", "parametersFile", "report", "qaReport", "heroReport", "evidence", "additionalEvidence"):
+        for name in paths(state.get(key)):
+            keep(name)
+
+    metrics = state.get("lockedMetrics")
+    if metrics:
+        path = contract.within(root, metrics)
+        if (path.parent / ".comparison-pending").exists():
+            raise WorkflowError("Interrupted or failed hero comparison. Recheck in a fresh directory.")
+        if path.is_file():
+            handoff["locked_metrics"] = keep(metrics)
+            for name in ("diff", "edge_diff", "overlay", "reference_mask", "actual_mask",
+                         "valid_mask", "alpha_diff"):
+                sidecar = path.with_name(name + ".png")
+                if sidecar.is_file():
+                    keep(sidecar.relative_to(root).as_posix())
+        else:
+            gaps.append(f"missing historical metrics: {metrics}")
+    for name in ("src/scene_params.json", "qa/report.md", "qa/blend-report.json", "analysis/reference-spec.md"):
+        if (root / name).is_file():
+            keep(name)
+    for key in ("lockedRender", "bestRender"):
+        if state.get(key):
+            handoff["render"] = keep(state[key])
+            break
+    if not handoff.get("render"):
+        gaps.append("no recorded winning render")
+    reports = {name for name in (state.get("report"), state.get("qaReport"), state.get("heroReport"), "qa/report.md")
+               if name and name.replace("\\", "/") in evidence}
+    conclusions = [str(state.get(key) or "") for key in ("lastDecision", "finalResult", "status", "heroStatus")]
+    report_conclusions = []
+    for report in sorted(reports):
+        text = (root / keep(report)).read_text(encoding="utf-8-sig")
+        report_conclusions.extend(re.findall(r"(?im)^[ \t]*final result:[ \t]*(.+)$", text))
+    conclusions.extend(report_conclusions)
+    conclusions = [s.strip() for s in conclusions if s.strip()]
+    if any(re.search(r"\bblocked\b", s, re.I) for s in conclusions):
+        status = "blocked"
+    elif (sealed and report_conclusions and all(s.startswith("passed") for s in report_conclusions)
+          and handoff.get("locked_metrics") and not gaps):
+        status = "passed"
+    else:
+        status = "unverified"
+    if sealed and (status != state["heroStatus"] or gaps):
+        raise WorkflowError("Conflicting hero conclusions or incomplete sealed evidence")
+    if gaps and not reason:
+        raise WorkflowError("Verify the selected checkpoint and give --selection-reason for a preview "
+                            "or legacy handoff: " + ", ".join(gaps))
+    checkpoint = root / source
+    before = contract.digest(checkpoint)
+    probe = blender_probe(checkpoint, blender, settings=settings)
+    if contract.digest(checkpoint) != before:
+        raise WorkflowError("Checkpoint changed while Blender was reading it.")
+    handoff.update(status=status, conclusions=list(dict.fromkeys(conclusions)), limitations=gaps, selection_reason=reason,
+                   checkpoint=probe["checkpoint"], checkpoint_sha256=before,
+                   source_dependencies=probe["dependencies"])
+    contract.checked_files(root, evidence)
+    return handoff, {"path": ref, "sha256": evidence[ref], "original_name": Path(ref).name}, state
+
+
+def adopt_hero(args):
+    """Verify the checkpoint in Blender before committing a new asset phase."""
+    root = Path(args.project).expanduser().resolve(strict=True)
+    project = contract.within(root, "project.json")
+    upgrade = args.command == "upgrade-hero"
+    if upgrade:
+        old = contract.read(project)
+        legacy = old["hero_handoff"]
+        if legacy.get("evidence"):
+            raise WorkflowError("Existing handoff already sealed. Do not reset its evidence.")
+        source = old["source_blend"]
+        settings = {key: old[key] for key in ("scene", "subject_collection", "unit_scale_length")}
+        settings["camera"] = legacy["camera"]
+    else:
+        if project.exists():
+            raise WorkflowError("This project already has project.json; resume its existing asset phase.")
+        source = args.blend_source
+        settings = {key: getattr(args, key) for key in ("scene", "subject_collection", "unit_scale_length", "camera")}
+    if not math.isfinite(settings["unit_scale_length"]) or settings["unit_scale_length"] <= 0:
+        raise WorkflowError("unit-scale-length must be finite and positive.")
+    source = contract.within(root, source, must_exist=True).relative_to(root).as_posix()
+    if Path(source).suffix.lower() != ".blend":
+        raise WorkflowError("Provide a .blend checkpoint.")
+    derived = contract.within(root, "model/asset_v001.blend")
+    if not upgrade and derived.exists():
+        raise WorkflowError("The proposed asset output already exists; inspect the current project.")
+    handoff, ref, state = hero_metadata(root, source, settings, (args.selection_reason or "").strip(), args.blender)
+    metadata = {
+        "schema_version": SCHEMA_VERSION, "title": root.name, "created_utc": utc_now(),
+        "project_id": uuid.uuid4().hex, "reference_images": [ref],
+        "unit_scale_length": settings["unit_scale_length"], "subject_collection": settings["subject_collection"],
+        "scene": settings["scene"], "source_blend": source,
+        "provenance": {"source_blend": source_record(root, source)},
+        "blend_file": derived.relative_to(root).as_posix(), "render_jobs": [], "hero_handoff": handoff,
+    }
+    result = {"status": "upgraded" if upgrade else "adopted", "project": str(root),
+              "source_blend": source, "phase": "asset", "camera": settings["camera"],
+              "hero_status": handoff["status"], "limitations": handoff["limitations"]}
+    if upgrade:
+        if old.get("blend_file") and contract.within(root, old["blend_file"]).is_file():
+            handoff["legacy_derived"] = source_record(root, old["blend_file"])
+        if not any(r["path"] == ref["path"] and r["sha256"] == ref["sha256"] for r in old["reference_images"]):
+            raise WorkflowError("Original reference differs from the legacy asset record.")
+        backup = project.with_name("project.before-" + uuid.uuid4().hex + ".json")
+        shutil.copy2(project, backup)
+        old.setdefault("project_id", metadata["project_id"])
+        old.update(hero_handoff={**legacy, **handoff}, provenance=metadata["provenance"])
+        write_json(project, old)
+        return {**result, "backup": str(backup)}
+    brief = initial_brief()
+    brief["priorities"] = state.get("topMismatches", [])
+    brief["notes"] = ["沿用主视图条件和误差，隐藏结构另记推定。", *handoff["limitations"]]
+    files = {"brief.json": brief, "reviews/review.json": initial_review(), "project.json": metadata}
+    for name in files:
+        destination = contract.within(root, name)
+        if destination.exists() and not destination.is_file():
+            raise WorkflowError(f"Unexpected handoff destination: {name}")
+    # Publish project.json last. Hard-link from staging to avoid replacing existing notes.
+    with tempfile.TemporaryDirectory(dir=root, prefix=".asset-handoff-") as temp:
+        for name, value in files.items():
+            staged = Path(temp) / Path(name).name
+            write_json(staged, value)
+            dest = contract.within(root, name)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link(staged, dest)
+            except FileExistsError:
+                if name == "project.json":
+                    raise WorkflowError("Asset phase already initialized; resume project.json.")
+    return result
 
 
 def local_request(command, *, port=9876, timeout=30, connector=None):
@@ -248,7 +543,15 @@ def mcp_info(*, port=9876, timeout=10):
         return {"status": "unavailable", "host": HOST, "port": port, "error": str(exc)}
 
 
-def doctor(*, blender=None, port=9876, timeout=10):
+def doctor(*, blender=None, port=9876, timeout=10, with_hero=False):
+    python = {"executable": sys.executable, "version": sys.version.split()[0], "supported": True}
+    if with_hero:
+        try:
+            import numpy
+            from PIL import Image
+            python.update(numpy=numpy.__version__, Pillow=Image.__version__)
+        except (ImportError, OSError) as exc:
+            raise WorkflowError(f"Hero comparison needs working Pillow and NumPy in {sys.executable}: {exc}") from exc
     paths = blender_candidates(blender)
     found = [path for path in paths if path.is_file()]
     blender_report = {"status": "found" if found else "not_found",
@@ -269,7 +572,7 @@ def doctor(*, blender=None, port=9876, timeout=10):
     else:
         blender_report["hint"] = "未在有限候选位置找到 Blender；可用 --blender 指定 blender.exe。"
     return {"checked_utc": utc_now(), "read_only": True,
-            "python": {"executable": sys.executable, "version": sys.version.split()[0]},
+            "python": python,
             "blender": blender_report, "mcp": mcp_info(port=port, timeout=timeout)}
 
 
@@ -363,8 +666,22 @@ def build_parser():
     init.add_argument("--reference", action="append", required=True)
     init.add_argument("--title", required=True)
     init.add_argument("--blend-source")
+    adopt = commands.add_parser("adopt-hero", help="在已有 hero 项目原位接续完整资产审查")
+    adopt.add_argument("--project", required=True)
+    adopt.add_argument("--blend-source", required=True, help="项目内选定的 hero .blend")
+    adopt.add_argument("--camera", required=True, help="原有锁定机位的对象名称")
+    adopt.add_argument("--scene", required=True)
+    adopt.add_argument("--subject-collection", required=True)
+    adopt.add_argument("--unit-scale-length", type=float, required=True, help="原场景的单位比例")
+    upgrade = commands.add_parser("upgrade-hero", help="核对旧接续记录并备份原 project.json")
+    upgrade.add_argument("--project", required=True)
+    for sub in (adopt, upgrade):
+        sub.add_argument("--selection-reason", help="旧档、预览或候选冲突时记录已核实的选择依据")
+    for sub in (init, adopt, upgrade):
+        sub.add_argument("--blender", help="用于后台核实来源工程的 Blender 可执行文件")
     check = commands.add_parser("doctor", help="只读检测 Python、Blender 与本机 MCP")
     check.add_argument("--blender")
+    check.add_argument("--with-hero", action="store_true", help="同时预检快速版对图的 Pillow 和 NumPy")
     check.add_argument("--port", type=int, default=9876)
     check.add_argument("--timeout", type=float, default=10)
     info = commands.add_parser("mcp-info", help="只读获取当前 Blender 场景信息")
@@ -381,17 +698,20 @@ def build_parser():
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
+        contract.require_python()
         if args.command == "init":
-            result = init_project(args.project, args.reference, args.title, args.blend_source)
+            result = init_project(args.project, args.reference, args.title, args.blend_source, args.blender)
+        elif args.command in ("adopt-hero", "upgrade-hero"):
+            result = adopt_hero(args)
         elif args.command == "doctor":
-            result = doctor(blender=args.blender, port=args.port, timeout=args.timeout)
+            result = doctor(blender=args.blender, port=args.port, timeout=args.timeout, with_hero=args.with_hero)
         elif args.command == "mcp-info":
             result = mcp_info(port=args.port, timeout=args.timeout)
         else:
             result = run_mcp_script(args.project, args.script, port=args.port, timeout=args.timeout)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("status") not in ("unavailable", "server_error") else 2
-    except (WorkflowError, OSError) as exc:
+    except (WorkflowError, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         result = {"status": "error", "error": str(exc), **getattr(exc, "details", {})}
         print(json.dumps(result, ensure_ascii=False, indent=2), file=sys.stderr)
         return 2

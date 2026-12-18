@@ -1,7 +1,7 @@
 """Small, project-scoped Blender helpers for the photo-to-Blender workflow.
 
 Inside Blender: run(project_dir, 'prepare'|'render'|'inspect', stage='all').
-Background: blender source.blend --background --python blender_workflow.py --
+Background: blender --background source.blend --python-exit-code 1 --python blender_workflow.py --
     --project PROJECT --action prepare --overwrite-derived
 
 No network calls and no model generation. Inspection is structural, not a claim
@@ -13,14 +13,22 @@ import argparse
 import hashlib
 import json
 import math
+import runpy
 import sys
+from types import SimpleNamespace
+import tempfile
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 import bpy
 from mathutils import Vector
 
+SCRIPTS = Path(__file__).resolve().parent
+contract = SimpleNamespace(**runpy.run_path(str(SCRIPTS / 'workflow_contract.py')))
+scene_tools = SimpleNamespace(**runpy.run_path(str(SCRIPTS / 'blender_source.py')))
+_path = contract.within
 OWNER = 'photo_to_blender_workflow_v1'
 CAMERAS = {
     'WF Hero': (1.35, -1.8, 1.0),
@@ -34,60 +42,28 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def _path(project, value, *, must_exist=False):
-    """Resolve before checking containment, including existing symlinks/junctions."""
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError('Project paths must be nonempty strings')
-    candidate = Path(value)
-    if not candidate.is_absolute():
-        candidate = project / candidate
-    candidate = candidate.resolve()
-    if candidate == project or not candidate.is_relative_to(project):
-        raise ValueError(f'Path must name a file inside the project: {value}')
-    if must_exist and not candidate.is_file():
-        raise FileNotFoundError(candidate)
-    return candidate
-
-
 def _write_json(project, relative, data):
-    target = _path(project, relative)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(data, ensure_ascii=False, indent=2,
-                                 allow_nan=False), encoding='utf-8')
+    contract.write(_path(project, relative), data)
 
 
 def _config(project):
-    config = json.loads(_path(project, 'project.json', must_exist=True)
-                        .read_text(encoding='utf-8-sig'))
-    if config.get('schema_version') != 1:
-        raise ValueError('Expected project.json schema_version: 1')
-    if not isinstance(config.get('subject_collection'), str):
-        raise ValueError('subject_collection must identify the model collection')
-    scale = config.get('unit_scale_length', 1.0)
-    if not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0:
-        raise ValueError('unit_scale_length must be finite and greater than zero')
-    protected_paths = {_path(project, 'project.json')}
-    for ref in config.get('reference_images', []):
-        protected_paths.add(_path(project, ref['path'], must_exist=True))
-    if config.get('source_blend'):
-        protected_paths.add(_path(project, config['source_blend'], must_exist=True))
-    _path(project, config.get('blend_file', 'model/replica.blend'))
-    render_paths = set()
-    for job in config.get('render_jobs', []):
-        output = _path(project, job['file'])
-        if output in protected_paths:
-            raise ValueError('Render output must not overwrite a reference or preserved source')
-        if output in render_paths:
-            raise ValueError('Each render job must use a distinct output file')
-        render_paths.add(output)
-        if output.suffix.lower() != '.png':
-            raise ValueError('render_jobs.file must end in .png')
-        if job.get('kind') not in ('gray', 'beauty'):
-            raise ValueError('render_jobs.kind must be gray or beauty')
-        for dimension in ('width', 'height'):
-            value = job.get(dimension)
-            if not isinstance(value, int) or isinstance(value, bool) or not 16 <= value <= 16384:
-                raise ValueError(f'{dimension} must be an integer from 16 to 16384')
+    config = contract.load_project(project)
+    scene = _scene(config)
+    current = Path(bpy.data.filepath).resolve() if bpy.data.filepath else None
+    original = config.get('source_blend')
+    trusted_input = original and current == _path(project, original)
+    handoff = config.get('hero_handoff')
+    if not trusted_input and scene.get('wf_project_id') == config.get('project_id'):
+        stored = scene.get('wf_hero_signature')
+        if stored and stored != contract.fingerprint(handoff):
+            raise ValueError('The loaded project and registered hero evidence differ')
+    if handoff:
+        legacy = handoff.get('legacy_derived')
+        if not trusted_input and scene.get('wf_project_id') != config['project_id']:
+            if not (legacy and current == _path(project, legacy['path'])
+                    and contract.digest(current) == legacy['sha256']):
+                raise ValueError('Load the adopted checkpoint or a derived version from this project')
+        scene_tools.verify_scene({**config, 'camera': handoff['camera']})
     return config
 
 
@@ -100,13 +76,43 @@ def _scene(config, name=None):
 
 
 def _subject(config, scene):
-    collection = bpy.data.collections.get(config['subject_collection'])
+    collection = (scene.collection if scene.collection.name == config['subject_collection']
+                  else bpy.data.collections.get(config['subject_collection']))
     if collection is None:
         raise ValueError(f'Subject collection does not exist: {config["subject_collection"]}')
-    scene_names = {obj.name for obj in scene.objects}
-    return [obj for obj in collection.all_objects
-            if obj.name in scene_names and obj.type in {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}
-            and obj.get('wf_owner') != OWNER]
+    if collection != scene.collection and collection not in list(scene.collection.children_recursive):
+        raise ValueError('Subject collection is outside the selected scene')
+    roots = set(collection.all_objects)
+    graph = scene.view_layers[0].depsgraph
+    graph.update()
+    objects = []
+    source_shapes = set()
+    generated_meshes = []
+    for item in graph.object_instances:
+        obj = item.object.original
+        root = item.parent.original if item.is_instance and item.parent else obj
+        if (root not in roots or obj.type not in {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}
+                or obj.get('wf_owner') == OWNER or root.hide_render or obj.hide_render):
+            continue
+        # Depsgraph instance records are ephemeral. Keep stable source IDs and copied transforms.
+        instance = None
+        if item.is_instance:
+            instance = {'root': root.name, 'path': [i for i in item.persistent_id if i != 2147483647],
+                        'source_collection': root.instance_collection.name if root.instance_collection else None}
+        world = item.matrix_world.copy()
+        part = (obj, world, instance)
+        if obj.type in {'FONT', 'CURVE', 'SURFACE', 'META'}:
+            # A source shape and its tessellated mesh can both appear in
+            # object_instances. _bounds already converts that shape to a mesh.
+            # Preserve real collection placements, even at identical transforms.
+            key = (root, obj, tuple(tuple(row) for row in world))
+            if item.is_instance and item.object.type == 'MESH':
+                generated_meshes.append((key, part))
+                continue
+            source_shapes.add(key)
+        objects.append(part)
+    objects.extend(part for key, part in generated_meshes if key not in source_shapes)
+    return objects
 
 
 def _bounds(objects, scene):
@@ -119,14 +125,14 @@ def _bounds(objects, scene):
     finite_count = 0
     depsgraph = scene.view_layers[0].depsgraph
     depsgraph.update()
-    for obj in objects:
+    for obj, world, _ in objects:
         evaluated = obj.evaluated_get(depsgraph)
         try:
             mesh = evaluated.to_mesh(preserve_all_data_layers=False, depsgraph=depsgraph)
             if mesh is None:
                 continue
             for vertex in mesh.vertices:
-                point = evaluated.matrix_world @ vertex.co
+                point = world @ vertex.co
                 if all(math.isfinite(value) for value in point):
                     finite_count += 1
                     for axis in range(3):
@@ -255,7 +261,8 @@ def _pack_references(project, config):
         image.use_fake_user = True
         image['wf_reference_sha256'] = digest
         image['wf_reference_original_name'] = reference.get('original_name', source.name)
-        image.pack()
+        if not image.packed_file:
+            image.pack()
         result.append({'path': reference['path'], 'image': image.name, 'sha256': digest,
                        'packed': bool(image.packed_file), 'fake_user': image.use_fake_user})
     return result
@@ -268,20 +275,33 @@ def _check_derived(project, config, overwrite):
     if config.get('source_blend') and target == _path(project, config['source_blend']):
         raise ValueError('blend_file must differ from the preserved source_blend')
     current = Path(bpy.data.filepath).resolve() if bpy.data.filepath else None
-    marked = any(scene.get('wf_project_dir') == str(project) for scene in bpy.data.scenes)
-    if current == target and not marked:
-        raise ValueError('Refusing to overwrite the loaded source blend; choose a new blend_file')
+    project_id = config.get('project_id')
+    marked = any((project_id and sc.get('wf_project_id') == project_id) or
+                 (not sc.get('wf_project_id') and sc.get('wf_project_dir') == str(project))
+                 for sc in bpy.data.scenes)
+    if target.exists() and (current != target or not marked):
+        raise ValueError('Refusing to replace another file. Load the marked derived file or choose a new version')
     if target.exists() and not overwrite:
         raise FileExistsError('Derived blend already exists; explicitly pass overwrite_derived=True '
                               'or --overwrite-derived: ' + str(target))
     return target
 
 
-def _save_derived(project, target):
+def _save_derived(project, config, target):
     target.parent.mkdir(parents=True, exist_ok=True)
+    if not config.get('project_id'):
+        if config.get('source_blend') and not config.get('provenance'):
+            name = config['source_blend']
+            config['provenance'] = {'source_blend': {'path': name, 'sha256': contract.digest(_path(project, name))}}
+        config['project_id'] = uuid.uuid4().hex
+        _write_json(project, 'project.json', config)
     for scene in bpy.data.scenes:
-        scene['wf_project_dir'] = str(project)
-    bpy.ops.wm.save_as_mainfile(filepath=str(target))
+        if not scene.library:
+            scene['wf_project_dir'] = str(project)
+            scene['wf_project_id'] = config['project_id']
+            scene['wf_hero_signature'] = contract.fingerprint(config.get('hero_handoff'))
+    if 'FINISHED' not in bpy.ops.wm.save_as_mainfile(filepath=str(target)):
+        raise RuntimeError('Failed to save derived blend')
 
 
 def _resolve_camera(scene, name):
@@ -312,24 +332,85 @@ def _file_output_nodes(scene):
     return nodes
 
 
-def _render(project, config, stage):
+def _observed_render(scene, requested, entry):
+    """Timeline camera bindings normally override scene.camera during render initialization."""
+    samples = []
+
+    def record(current, *unused):
+        samples.append({'scene': current.name, 'camera': current.camera.name if current.camera else None,
+                        'frame': current.frame_current, 'subframe': current.frame_subframe})
+
+    before, after = bpy.app.handlers.render_pre, bpy.app.handlers.render_post
+    before.append(record)
+    after.append(record)
+    try:
+        # render(scene=...) can copy the active scene's time into another scene.
+        # Bind the target context without changing the user's window or timeline.
+        layer = bpy.context.view_layer if bpy.context.scene == scene else scene.view_layers[0]
+        with bpy.context.temp_override(scene=scene, view_layer=layer):
+            # The original object can still hold a different keyframe's local
+            # values on first evaluation of a non-active scene.
+            graph = bpy.context.evaluated_depsgraph_get()
+            camera = scene.camera.evaluated_get(graph)
+            world = camera.matrix_world.copy()
+            entry.update({'camera_type': camera.data.type,
+                          'camera_transform_space': 'WORLD',
+                          'camera_location': list(world.translation),
+                          'camera_rotation_euler': list(world.to_euler('XYZ')),
+                          'camera_matrix_world': [list(row) for row in world],
+                          'camera_lens_mm': camera.data.lens,
+                          'camera_shift': [camera.data.shift_x, camera.data.shift_y],
+                          'camera_ortho_scale': camera.data.ortho_scale})
+            result = bpy.ops.render.render(write_still=True)
+        if 'FINISHED' not in result or len(samples) != 2 or any(s != requested for s in samples):
+            raise RuntimeError(f'Render context changed, expected {requested}, observed {samples}')
+        return samples
+    finally:
+        before.remove(record)
+        after.remove(record)
+
+
+def _selected(project, config, stage, only):
     jobs = [job for job in config.get('render_jobs', [])
             if stage == 'all' or job['kind'] == stage]
+    if only is not None:
+        if isinstance(only, str):
+            only = [only]
+        selected = set(only)
+        missing = selected - {job['file'] for job in jobs}
+        if missing:
+            raise ValueError('No matching job in selected stage: ' + ', '.join(sorted(missing)))
+        jobs = [job for job in jobs if job['file'] in selected]
     if not jobs:
         raise ValueError(f'No render_jobs match stage: {stage}')
     # Validate all selected destinations and cameras before a first render starts.
     resolved = [(job, _scene(config, job.get('scene')),
                  _path(project, job['file'])) for job in jobs]
     for job, scene, target in resolved:
-        _resolve_camera(scene, job.get('camera'))
-    report = {'schema_version': 1, 'created_at': _now(), 'stage': stage,
+        if job.get('camera') or not any(m.camera for m in scene.timeline_markers):
+            _resolve_camera(scene, job.get('camera'))
+        if 'frame' in job:
+            limits = bpy.types.Scene.bl_rna.properties['frame_current']
+            if not limits.hard_min <= job['frame'] <= limits.hard_max:
+                raise ValueError('Frame exceeds this Blender version’s range')
+    return resolved
+
+
+def _render(project, config, stage, only, resolved, version):
+    index_path = _path(project, contract.INDEX)
+    index = contract.read(index_path) if index_path.exists() else {}
+    log_file = (f'logs/render_{stage}.json' if only is None else
+                f'logs/render_selected_{uuid.uuid4().hex}.json')
+    report = {'schema_version': 1, 'created_at': _now(), 'stage': stage, 'log_file': log_file,
               'blender_version': bpy.app.version_string, 'jobs': []}
-    gray = _gray_material() if any(job['kind'] == 'gray' for job in jobs) else None
+    report['blend_sha256'] = version
+    gray = _gray_material() if any(job['kind'] == 'gray' for job, _, _ in resolved) else None
     for job, scene, target in resolved:
         target.parent.mkdir(parents=True, exist_ok=True)
         render = scene.render
         image_settings = render.image_settings
-        saved = {'camera': scene.camera, 'x': render.resolution_x,
+        saved = {'camera': scene.camera, 'frame': scene.frame_current, 'subframe': scene.frame_subframe,
+                 'x': render.resolution_x,
                  'y': render.resolution_y, 'percentage': render.resolution_percentage,
                  'filepath': render.filepath, 'format': image_settings.file_format,
                  'color_mode': image_settings.color_mode, 'color_depth': image_settings.color_depth,
@@ -340,14 +421,25 @@ def _render(project, config, stage):
                  'overrides': [(layer, layer.material_override) for layer in scene.view_layers]}
         entry = {'file': job['file'], 'scene': scene.name, 'camera': job.get('camera'),
                  'kind': job['kind'], 'width': job['width'], 'height': job['height'],
-                 'engine': scene.render.engine, 'status': 'running'}
+                 'engine': scene.render.engine, 'status': 'running', 'blend_sha256': version,
+                 'job_sha256': contract.job_hash(config, job), 'started': _now()}
+        bindings = [(m, m.camera) for m in scene.timeline_markers if m.camera] if job.get('camera') else []
+        index[job['file']] = entry
+        contract.write(index_path, index)
         started = time.monotonic()
+        pending = None
         try:
+            for marker, _ in bindings:
+                marker.camera = None
+            if 'frame' in job:
+                scene.frame_set(job['frame'])
             scene.camera = _resolve_camera(scene, job.get('camera'))
             render.resolution_x, render.resolution_y = job['width'], job['height']
             render.resolution_percentage = 100
             render.pixel_aspect_x = render.pixel_aspect_y = 1
-            render.filepath = str(target)
+            with tempfile.NamedTemporaryFile(dir=target.parent, suffix='.png', delete=False) as output:
+                pending = Path(output.name)
+            render.filepath = str(pending)
             render.use_file_extension = True
             image_settings.file_format = 'PNG'
             image_settings.color_mode = 'RGBA' if render.film_transparent else 'RGB'
@@ -359,35 +451,38 @@ def _render(project, config, stage):
                     layer.material_override = gray
             for node, muted in saved['file_output_nodes']:
                 node.mute = True
-            entry.update({'camera_actual': scene.camera.name,
-                          'camera_type': scene.camera.data.type,
-                          'camera_location': list(scene.camera.location),
-                          'camera_rotation_euler': list(scene.camera.rotation_euler),
-                          'camera_ortho_scale': scene.camera.data.ortho_scale,
+            expected = {'scene': scene.name, 'camera': scene.camera.name, 'frame': scene.frame_current,
+                        'subframe': scene.frame_subframe}
+            if expected['frame'] != job.get('frame', saved['frame']):
+                raise ValueError(f'Could not set requested frame: {job}')
+            entry.update({'frame': scene.frame_current, 'subframe': scene.frame_subframe,
                           'color_management': {'view_transform': scene.view_settings.view_transform,
                                                'look': scene.view_settings.look,
                                                'exposure': scene.view_settings.exposure,
                                                'gamma': scene.view_settings.gamma},
                           'cycles_samples': scene.cycles.samples if render.engine == 'CYCLES' else None})
-            bpy.ops.render.render(write_still=True, scene=scene.name)
-            # Read PNG IHDR rather than trusting requested dimensions or Render Result.
-            import struct
-            header = target.read_bytes()[:24]
-            if header[:8] != b'\x89PNG\r\n\x1a\n':
-                raise RuntimeError('Render did not produce a PNG file')
-            actual = struct.unpack('>II', header[16:24])
+            entry['observed'] = _observed_render(scene, expected, entry)
+            entry['camera_actual'] = entry['observed'][0]['camera']
+            actual = contract.png_size(pending)
             entry['actual_dimensions'] = list(actual)
             if actual != (job['width'], job['height']):
                 raise RuntimeError(f'Unexpected rendered dimensions: {actual}')
+            entry['sha256'] = contract.digest(pending)
+            pending.replace(target)
             entry['status'] = 'complete'
-            entry['sha256'] = hashlib.sha256(target.read_bytes()).hexdigest()
         except BaseException as exc:
             entry['status'] = 'failed'
             entry['error'] = f'{type(exc).__name__}: {exc}'
             raise
         finally:
+            if pending is not None:
+                pending.unlink(missing_ok=True)
             for layer, material in saved['overrides']:
                 layer.material_override = material
+            for marker, camera in bindings:
+                marker.camera = camera
+            if 'frame' in job:
+                scene.frame_set(saved['frame'], subframe=saved['subframe'])
             scene.camera = saved['camera']
             render.resolution_x, render.resolution_y = saved['x'], saved['y']
             render.resolution_percentage = saved['percentage']
@@ -403,14 +498,15 @@ def _render(project, config, stage):
                 node.mute = muted
             entry['elapsed_seconds'] = round(time.monotonic() - started, 3)
             report['jobs'].append(entry)
-            _write_json(project, f'logs/render_{stage}.json', report)
+            _write_json(project, log_file, report)
+            contract.write(index_path, index)
     return report
 
 
-def _inspect(project, config):
+def _inspect(project, config, fresh=False):
     dirty_at_entry = bpy.data.is_dirty
     loaded = Path(bpy.data.filepath) if bpy.data.filepath else None
-    loaded_digest = hashlib.sha256(loaded.read_bytes()).hexdigest() if loaded and loaded.is_file() else None
+    loaded_digest = contract.digest(loaded) if loaded and loaded.is_file() else None
     scene = _scene(config)
     subject = _subject(config, scene)
     issues = []
@@ -437,7 +533,8 @@ def _inspect(project, config):
         source = _path(project, ref['path'], must_exist=True)
         digest = hashlib.sha256(source.read_bytes()).hexdigest()
         matches = [image for image in bpy.data.images
-                   if image.get('wf_reference_sha256') == digest]
+                   if image.get('wf_reference_sha256') == digest and image.packed_file
+                   and hashlib.sha256(image.packed_file.data).hexdigest() == digest]
         references.append({'path': ref['path'], 'sha256': digest,
                            'source_matches_manifest': not ref.get('sha256') or digest == ref['sha256'].lower(),
                            'packed_images': [{'name': im.name, 'packed': bool(im.packed_file),
@@ -451,11 +548,39 @@ def _inspect(project, config):
         issues.append('Non-finite mesh vertices found')
     if any(not ref['packed_and_persistent'] for ref in references):
         issues.append('Some reference images are not packed with fake-user persistence')
+    subject_parts = [{'object': obj.name, 'instance': instance,
+                      'world_matrix': [list(row) for row in world], 'data': obj.data.name,
+                      'parent': obj.parent.name if obj.parent else None,
+                      'modifiers': [modifier.name for modifier in obj.modifiers],
+                      'materials': [slot.material.name for slot in obj.material_slots if slot.material]}
+                     for obj, world, instance in subject]
+    jobs = {}
+    for job in config.get('render_jobs', []):
+        sc = _scene(config, job.get('scene'))
+        frame = job.get('frame', sc.frame_current)
+        markers = [m for m in sc.timeline_markers if m.camera and m.frame <= frame]
+        if not job.get('camera') and markers:
+            camera = max(markers, key=lambda m: m.frame).camera
+        else:
+            camera = _resolve_camera(sc, job.get('camera'))
+        jobs[job['file']] = {'scene': sc.name, 'camera': camera.name, 'frame': frame,
+                             'subframe': 0.0 if 'frame' in job else sc.frame_subframe}
+    deps = scene_tools.dependencies()
+    if not deps['portable']:
+        issues.append('Unpacked or missing dependencies. See dependencies for details.')
     report = {'schema_version': 1, 'created_at': _now(), 'blender_version': bpy.app.version_string,
+              'render_index_sha256': (contract.digest(_path(project, contract.INDEX))
+                                      if _path(project, contract.INDEX).is_file() else None),
+              'dependencies': deps, 'jobs': jobs, 'project_sha256': contract.project_hash(config),
+              'hero_camera': config.get('hero_handoff', {}).get('camera'),
+              'hero_signature': scene.get('wf_hero_signature'), 'project_id': scene.get('wf_project_id'),
               'loaded_blend': bpy.data.filepath, 'loaded_blend_sha256': loaded_digest,
-              'background_process': bpy.app.background, 'in_memory_dirty': dirty_at_entry,
+              'background_process': bpy.app.background,
+              'fresh_background': bool(fresh and bpy.app.background and loaded and
+                                       loaded.resolve() == _path(project, config['blend_file'])), 'in_memory_dirty': dirty_at_entry,
               'subject_collection': config['subject_collection'],
-              'subject_object_count': len(subject), 'scene_count': len(bpy.data.scenes),
+              'subject_object_count': len(subject), 'subject_parts': subject_parts,
+              'scene_count': len(bpy.data.scenes),
               'scenes': [{'name': sc.name, 'object_count': len(sc.objects),
                           'camera': sc.camera.name if sc.camera else None,
                           'unit_system': sc.unit_settings.system,
@@ -473,7 +598,7 @@ def _inspect(project, config):
     return report
 
 
-def run(project_dir, action, stage='all', overwrite_derived=False):
+def run(project_dir, action, stage='all', overwrite_derived=False, only=None, *, _fresh_cli=False):
     """Run explicitly requested work; inspect never edits or saves the blend.
 
     prepare/render save only config.blend_file, never an unmarked loaded source.
@@ -488,12 +613,20 @@ def run(project_dir, action, stage='all', overwrite_derived=False):
         raise ValueError('action must be prepare, render or inspect')
     if stage not in {'gray', 'beauty', 'all'}:
         raise ValueError('stage must be gray, beauty or all')
+    if only is not None and action != 'render':
+        raise ValueError('only applies to render jobs')
+    if action == 'inspect' and (project / 'project.json').is_file():
+        # A failed attempt must not leave a previous success looking current.
+        _write_json(project, contract.INSPECTION, {'status': 'incomplete', 'started': _now()})
     config = _config(project)
     if action == 'inspect':
-        return _inspect(project, config)
+        return _inspect(project, config, _fresh_cli)
     # Refuse accidental overwrites before changing anything in memory.
     target = _check_derived(project, config, overwrite_derived)
     if action == 'prepare':
+        if config.get('hero_handoff'):
+            raise ValueError('Preserve the matched hero rig. Skip prepare for a handoff.')
+        scene_tools.pack_images()
         scene = _scene(config)
         subject = _subject(config, scene)
         low, high, corners = _bounds(subject, scene)
@@ -514,7 +647,7 @@ def run(project_dir, action, stage='all', overwrite_derived=False):
         _gray_material()
         references = _pack_references(project, config)
         scene.camera = _resolve_camera(scene, 'WF Hero')
-        _save_derived(project, target)
+        _save_derived(project, config, target)
         report = {'schema_version': 1, 'created_at': _now(), 'action': 'prepare',
                   'blend_file': str(target), 'references': references,
                   'note': 'Model transforms and user objects preserved; auto cameras are a starting point, '
@@ -522,13 +655,25 @@ def run(project_dir, action, stage='all', overwrite_derived=False):
         _write_json(project, 'logs/prepare.json', report)
         _inspect(project, config)
         return report
-    # Existing camera/light setups may skip prepare; rendering still verifies and
-    # packs references so the saved result is independently inspectable.
-    references = _pack_references(project, config)
-    report = _render(project, config, stage)
+    resolved = _selected(project, config, stage, only)
+    # Python edits need not set is_dirty. Only a pristine background invocation can
+    # reuse saved bytes. In-process build scripts and MCP save before rendering.
+    clean = (_fresh_cli and bpy.app.background and bpy.data.filepath and
+             Path(bpy.data.filepath).resolve() == target and config.get('project_id') and
+             _scene(config).get('wf_project_id') == config['project_id'] and
+             scene_tools.dependencies()['portable'])
+    if clean:
+        references = config['reference_images']
+    else:
+        scene_tools.pack_images()
+        references = _pack_references(project, config)
+        _save_derived(project, config, target)
+    version = contract.digest(target)
+    report = _render(project, config, stage, only, resolved, version)
+    if contract.digest(target) != version:
+        raise RuntimeError('Derived blend changed during rendering')
     report['references'] = references
-    _write_json(project, f'logs/render_{stage}.json', report)
-    _save_derived(project, target)
+    _write_json(project, report['log_file'], report)
     return report
 
 
@@ -538,11 +683,39 @@ def main():
     parser.add_argument('--action', required=True, choices=['prepare', 'render', 'inspect'])
     parser.add_argument('--stage', default='all', choices=['gray', 'beauty', 'all'])
     parser.add_argument('--overwrite-derived', action='store_true')
+    parser.add_argument('--only', action='append', help='Render exactly this manifest file (repeatable).')
     arguments = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []
     args = parser.parse_args(arguments)
-    result = run(args.project, args.action, args.stage, args.overwrite_derived)
+    prefix = sys.argv[1:sys.argv.index('--')]
+    # Explicit allowlist: no earlier Python, frame setters, render actions, or startup scripts.
+    valid = {'-b', '--background', '--factory-startup', '--disable-autoexec', '-noaudio'}
+    i = 0
+    while i < len(prefix):
+        arg = prefix[i]
+        if arg in valid or (bpy.data.filepath and Path(arg).resolve() == Path(bpy.data.filepath).resolve()):
+            i += 1
+        elif arg in ('-t', '--threads') and i + 1 < len(prefix):
+            i += 2
+        elif arg == '--python-exit-code' and i + 1 < len(prefix) and prefix[i + 1] != '0':
+            i += 2
+        else:
+            break
+    fresh = (len(prefix) == i + 2 and prefix[i] in ('-P', '--python') and
+             Path(prefix[i + 1]).resolve() == Path(__file__).resolve() and not bpy.data.is_dirty)
+    result = run(args.project, args.action, args.stage, args.overwrite_derived, args.only,
+                 _fresh_cli=fresh)
+    if args.action == 'inspect' and not result['fresh_background']:
+        raise ValueError('Run inspect alone in a fresh background process on project.blend_file')
     print('WORKFLOW_RESULT ' + json.dumps(result, ensure_ascii=False, allow_nan=False))
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except Exception:
+        # Some Blender invocations otherwise report zero after a Python failure.
+        if not bpy.app.background:
+            raise
+        import traceback
+        traceback.print_exc()
+        raise SystemExit(1)
